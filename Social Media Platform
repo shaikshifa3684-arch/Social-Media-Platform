@@ -1,0 +1,748 @@
+# ================================
+# Prodigy Infotech — Task-05
+# Social Media Platform (Flask + SQLite)
+# Single-file app for quick start. Create folders `templates/`, `static/`, `uploads/` and paste the files below.
+# Python 3.10+
+# ================================
+#
+# Quick Start
+# 1) pip install flask flask_sqlalchemy flask_login werkzeug
+# 2) set FLASK_APP=app.py (Windows) or export FLASK_APP=app.py (macOS/Linux)
+# 3) flask run  (first run will auto-create the database)
+# 4) Open http://127.0.0.1:5000
+#
+# Optional packages: python-dotenv (if you want .env), pillow (if you want to validate images)
+#
+# Features
+# - User registration & login (profiles with avatar, bio)
+# - Create text/image/video posts
+# - Like & comment on posts
+# - Tag posts (comma-separated) & filter by tag
+# - Follow/unfollow users
+# - Notifications for likes, comments, follows
+# - Explore: trending (last 7 days) by engagement
+# - Simple, clean UI with minimal CSS (mobile friendly)
+#
+# SECURITY NOTE (for learning/demo): this is a simplified implementation. For production, add CSRF protection,
+# stricter file validation, rate limiting, secure cookies, background tasks for thumbnails, etc.
+# ================================
+
+from __future__ import annotations
+import os
+import uuid
+import datetime as dt
+from typing import Optional
+
+from flask import (
+    Flask, render_template, request, redirect, url_for, flash, abort,
+    send_from_directory
+)
+from flask_sqlalchemy import SQLAlchemy
+from flask_login import (
+    LoginManager, login_user, logout_user, current_user, login_required, UserMixin
+)
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+
+# -------------------- App Config --------------------
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
+TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.makedirs(TEMPLATES_DIR, exist_ok=True)
+os.makedirs(STATIC_DIR, exist_ok=True)
+
+app = Flask(__name__, template_folder=TEMPLATES_DIR, static_folder=STATIC_DIR)
+app.config.update(
+    SECRET_KEY=os.environ.get("SECRET_KEY", "dev-secret-change-me"),
+    SQLALCHEMY_DATABASE_URI=os.environ.get(
+        "DATABASE_URL", f"sqlite:///{os.path.join(BASE_DIR, 'app.db')}"
+    ),
+    SQLALCHEMY_TRACK_MODIFICATIONS=False,
+    MAX_CONTENT_LENGTH=25 * 1024 * 1024,  # 25 MB upload cap
+)
+
+ALLOWED_IMAGE_EXT = {"png", "jpg", "jpeg", "gif"}
+ALLOWED_VIDEO_EXT = {"mp4", "mov", "webm", "ogg"}
+
+# -------------------- DB & Auth --------------------
+db = SQLAlchemy(app)
+login_manager = LoginManager(app)
+login_manager.login_view = "login"
+
+# -------------------- Models --------------------
+class Follow(db.Model):
+    __tablename__ = "follows"
+    follower_id = db.Column(db.Integer, db.ForeignKey("users.id"), primary_key=True)
+    following_id = db.Column(db.Integer, db.ForeignKey("users.id"), primary_key=True)
+    created_at = db.Column(db.DateTime, default=dt.datetime.utcnow)
+
+class Like(db.Model):
+    __tablename__ = "likes"
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+    post_id = db.Column(db.Integer, db.ForeignKey("posts.id"), nullable=False)
+    created_at = db.Column(db.DateTime, default=dt.datetime.utcnow)
+    __table_args__ = (db.UniqueConstraint('user_id', 'post_id', name='uq_like_user_post'),)
+
+class Notification(db.Model):
+    __tablename__ = "notifications"
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)  # receiver
+    actor_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False) # initiator
+    post_id = db.Column(db.Integer, db.ForeignKey("posts.id"), nullable=True)
+    kind = db.Column(db.String(20))  # 'like', 'comment', 'follow'
+    created_at = db.Column(db.DateTime, default=dt.datetime.utcnow)
+    read = db.Column(db.Boolean, default=False)
+
+post_tags = db.Table(
+    "post_tags",
+    db.Column("post_id", db.Integer, db.ForeignKey("posts.id"), primary_key=True),
+    db.Column("tag_id", db.Integer, db.ForeignKey("tags.id"), primary_key=True),
+)
+
+class User(UserMixin, db.Model):
+    __tablename__ = "users"
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(32), unique=True, nullable=False)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
+    bio = db.Column(db.String(280), default="")
+    avatar = db.Column(db.String(255), default="")  # filename in uploads
+    created_at = db.Column(db.DateTime, default=dt.datetime.utcnow)
+
+    posts = db.relationship("Post", backref="author", lazy=True, cascade="all, delete")
+    comments = db.relationship("Comment", backref="author", lazy=True, cascade="all, delete")
+
+    followers = db.relationship(
+        "User",
+        secondary="follows",
+        primaryjoin=(Follow.following_id == id),
+        secondaryjoin=(Follow.follower_id == id),
+        backref=db.backref("following", lazy="dynamic"),
+        lazy="dynamic",
+        viewonly=True,
+    )
+
+    def set_password(self, password: str):
+        self.password_hash = generate_password_hash(password)
+
+    def check_password(self, password: str) -> bool:
+        return check_password_hash(self.password_hash, password)
+
+class Post(db.Model):
+    __tablename__ = "posts"
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+    content = db.Column(db.Text, default="")
+    media = db.Column(db.String(255), default="")  # uploaded filename (image/video)
+    media_type = db.Column(db.String(10), default="")  # 'image' or 'video'
+    created_at = db.Column(db.DateTime, default=dt.datetime.utcnow)
+
+    comments = db.relationship("Comment", backref="post", lazy=True, cascade="all, delete")
+    likes = db.relationship("Like", backref="post", lazy=True, cascade="all, delete")
+    tags = db.relationship("Tag", secondary=post_tags, back_populates="posts")
+
+class Comment(db.Model):
+    __tablename__ = "comments"
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+    post_id = db.Column(db.Integer, db.ForeignKey("posts.id"), nullable=False)
+    text = db.Column(db.String(500), nullable=False)
+    created_at = db.Column(db.DateTime, default=dt.datetime.utcnow)
+
+class Tag(db.Model):
+    __tablename__ = "tags"
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(32), unique=True, nullable=False, index=True)
+    posts = db.relationship("Post", secondary=post_tags, back_populates="tags")
+
+# -------------------- Utils --------------------
+@login_manager.user_loader
+def load_user(user_id: str) -> Optional[User]:
+    return User.query.get(int(user_id))
+
+@app.template_filter("timesince")
+def timesince(value: dt.datetime) -> str:
+    if not value:
+        return ""
+    now = dt.datetime.utcnow()
+    diff = now - value
+    s = int(diff.total_seconds())
+    if s < 60:
+        return f"{s}s"
+    m = s // 60
+    if m < 60:
+        return f"{m}m"
+    h = m // 60
+    if h < 24:
+        return f"{h}h"
+    d = h // 24
+    if d < 7:
+        return f"{d}d"
+    return value.strftime("%Y-%m-%d")
+
+def allowed_file(filename: str) -> tuple[bool, str]:
+    ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
+    if ext in ALLOWED_IMAGE_EXT:
+        return True, 'image'
+    if ext in ALLOWED_VIDEO_EXT:
+        return True, 'video'
+    return False, ''
+
+# -------------------- DB Init --------------------
+@app.before_first_request
+def init_db():
+    db.create_all()
+
+# -------------------- Routes --------------------
+@app.route("/")
+def home():
+    q = Post.query.order_by(Post.created_at.desc())
+    tag = request.args.get('tag')
+    if tag:
+        t = Tag.query.filter_by(name=tag.strip().lower()).first()
+        if t:
+            q = t.posts  # this returns a list-like; convert below
+            posts = sorted(q, key=lambda p: p.created_at, reverse=True)
+        else:
+            posts = []
+    else:
+        posts = q.all()
+    return render_template("index.html", posts=posts, tag=tag)
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+        if not username or not email or not password:
+            flash("All fields are required.", "error")
+            return redirect(url_for('register'))
+        if User.query.filter((User.username==username)|(User.email==email)).first():
+            flash("Username or email already taken.", "error")
+            return redirect(url_for('register'))
+        u = User(username=username, email=email)
+        u.set_password(password)
+        db.session.add(u)
+        db.session.commit()
+        flash("Account created. Please log in.", "success")
+        return redirect(url_for('login'))
+    return render_template("register.html")
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        user = User.query.filter_by(username=username).first()
+        if user and user.check_password(password):
+            login_user(user)
+            flash("Welcome back!", "success")
+            return redirect(url_for('home'))
+        flash("Invalid credentials.", "error")
+    return render_template("login.html")
+
+@app.route("/logout")
+@login_required
+def logout():
+    logout_user()
+    flash("Logged out.", "success")
+    return redirect(url_for('home'))
+
+@app.route("/u/<username>")
+def profile(username):
+    user = User.query.filter_by(username=username).first_or_404()
+    posts = Post.query.filter_by(user_id=user.id).order_by(Post.created_at.desc()).all()
+    is_following = False
+    if current_user.is_authenticated and current_user.id != user.id:
+        is_following = (
+            Follow.query.filter_by(follower_id=current_user.id, following_id=user.id).first()
+            is not None
+        )
+    followers_count = Follow.query.filter_by(following_id=user.id).count()
+    following_count = Follow.query.filter_by(follower_id=user.id).count()
+    return render_template("profile.html", user=user, posts=posts,
+                           is_following=is_following,
+                           followers_count=followers_count,
+                           following_count=following_count)
+
+@app.route("/settings", methods=["GET", "POST"])
+@login_required
+def settings():
+    if request.method == "POST":
+        bio = request.form.get("bio", "")[:280]
+        avatar = request.files.get("avatar")
+        current_user.bio = bio
+        if avatar and avatar.filename:
+            ok, mtype = allowed_file(avatar.filename)
+            if not ok or mtype != 'image':
+                flash("Avatar must be an image.", "error")
+                return redirect(url_for('settings'))
+            fname = secure_filename(avatar.filename)
+            ext = fname.rsplit('.', 1)[-1].lower()
+            unique = f"{uuid.uuid4().hex}.{ext}"
+            avatar.save(os.path.join(UPLOAD_DIR, unique))
+            current_user.avatar = unique
+        db.session.commit()
+        flash("Profile updated.", "success")
+        return redirect(url_for('profile', username=current_user.username))
+    return render_template("settings.html")
+
+@app.route("/post/new", methods=["GET", "POST"])
+@login_required
+def new_post():
+    if request.method == "POST":
+        content = request.form.get("content", "").strip()
+        tags_raw = request.form.get("tags", "")
+        media_file = request.files.get("media")
+        media_name = ""
+        media_type = ""
+        if media_file and media_file.filename:
+            ok, mtype = allowed_file(media_file.filename)
+            if not ok:
+                flash("Unsupported file type.", "error")
+                return redirect(url_for('new_post'))
+            fname = secure_filename(media_file.filename)
+            ext = fname.rsplit('.', 1)[-1].lower()
+            unique = f"{uuid.uuid4().hex}.{ext}"
+            media_file.save(os.path.join(UPLOAD_DIR, unique))
+            media_name = unique
+            media_type = mtype
+        post = Post(user_id=current_user.id, content=content, media=media_name, media_type=media_type)
+        # tags
+        tag_names = [t.strip().lower() for t in tags_raw.split(',') if t.strip()]
+        for tn in dict.fromkeys(tag_names):  # preserve order, de-dup
+            tag = Tag.query.filter_by(name=tn).first()
+            if not tag:
+                tag = Tag(name=tn)
+            post.tags.append(tag)
+        db.session.add(post)
+        db.session.commit()
+        flash("Posted!", "success")
+        return redirect(url_for('home'))
+    return render_template("new_post.html")
+
+@app.route("/post/<int:post_id>")
+def post_detail(post_id):
+    p = Post.query.get_or_404(post_id)
+    return render_template("post_detail.html", p=p)
+
+@app.route("/like/<int:post_id>", methods=["POST"]) 
+@login_required
+def like(post_id):
+    p = Post.query.get_or_404(post_id)
+    existing = Like.query.filter_by(user_id=current_user.id, post_id=p.id).first()
+    if existing:
+        db.session.delete(existing)
+        db.session.commit()
+        flash("Unliked.", "success")
+    else:
+        like = Like(user_id=current_user.id, post_id=p.id)
+        db.session.add(like)
+        if p.author.id != current_user.id:
+            notif = Notification(user_id=p.author.id, actor_id=current_user.id, post_id=p.id, kind='like')
+            db.session.add(notif)
+        db.session.commit()
+        flash("Liked!", "success")
+    return redirect(request.referrer or url_for('home'))
+
+@app.route("/comment/<int:post_id>", methods=["POST"]) 
+@login_required
+def comment(post_id):
+    p = Post.query.get_or_404(post_id)
+    text = request.form.get("text", "").strip()
+    if not text:
+        flash("Comment cannot be empty.", "error")
+        return redirect(url_for('post_detail', post_id=p.id))
+    c = Comment(user_id=current_user.id, post_id=p.id, text=text)
+    db.session.add(c)
+    if p.author.id != current_user.id:
+        notif = Notification(user_id=p.author.id, actor_id=current_user.id, post_id=p.id, kind='comment')
+        db.session.add(notif)
+    db.session.commit()
+    flash("Comment added.", "success")
+    return redirect(url_for('post_detail', post_id=p.id))
+
+@app.route("/follow/<username>", methods=["POST"]) 
+@login_required
+def follow(username):
+    target = User.query.filter_by(username=username).first_or_404()
+    if target.id == current_user.id:
+        flash("You can't follow yourself.", "error")
+        return redirect(url_for('profile', username=username))
+    rel = Follow.query.filter_by(follower_id=current_user.id, following_id=target.id).first()
+    if rel:
+        db.session.delete(rel)
+        db.session.commit()
+        flash("Unfollowed.", "success")
+    else:
+        f = Follow(follower_id=current_user.id, following_id=target.id)
+        db.session.add(f)
+        notif = Notification(user_id=target.id, actor_id=current_user.id, kind='follow')
+        db.session.add(notif)
+        db.session.commit()
+        flash("Following.", "success")
+    return redirect(url_for('profile', username=username))
+
+@app.route("/notifications")
+@login_required
+def notifications():
+    notifs = Notification.query.filter_by(user_id=current_user.id).order_by(Notification.created_at.desc()).all()
+    return render_template("notifications.html", notifs=notifs)
+
+@app.route("/notifications/read", methods=["POST"]) 
+@login_required
+def mark_notifications_read():
+    Notification.query.filter_by(user_id=current_user.id, read=False).update({Notification.read: True})
+    db.session.commit()
+    flash("Notifications marked as read.", "success")
+    return redirect(url_for('notifications'))
+
+@app.route("/explore")
+def explore():
+    seven_days_ago = dt.datetime.utcnow() - dt.timedelta(days=7)
+    # Simple trending score: likes*2 + comments within 7 days; then fallback to creation time
+    posts = Post.query.order_by(Post.created_at.desc()).all()
+    def score(p: Post) -> int:
+        likes = Like.query.filter(Like.post_id==p.id, Like.created_at>=seven_days_ago).count()
+        comments = Comment.query.filter(Comment.post_id==p.id, Comment.created_at>=seven_days_ago).count()
+        return likes * 2 + comments
+    ranked = sorted(posts, key=lambda p: (score(p), p.created_at), reverse=True)
+    return render_template("explore.html", posts=ranked)
+
+@app.route("/uploads/<path:filename>")
+def uploaded_file(filename):
+    # In production, serve uploads via CDN or protected storage.
+    return send_from_directory(UPLOAD_DIR, filename)
+
+# -------------------- Error Pages --------------------
+@app.errorhandler(404)
+def not_found(e):
+    return render_template("404.html"), 404
+
+@app.errorhandler(413)
+def too_large(e):
+    flash("File too large (limit 25 MB).", "error")
+    return redirect(url_for('home'))
+
+# -------------------- Template Files --------------------
+# Create the template files below in ./templates/
+# layout.html
+layout_html = """{% set title = title or 'ProSocial' %}
+<!doctype html>
+<html lang=\"en\">
+<head>
+  <meta charset=\"utf-8\">
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+  <title>{{ title }}</title>
+  <link rel=\"stylesheet\" href=\"{{ url_for('static', filename='styles.css') }}\">
+</head>
+<body>
+  <nav class=\"nav\">
+    <a href=\"{{ url_for('home') }}\" class=\"brand\">ProSocial</a>
+    <form action=\"{{ url_for('home') }}\" method=\"get\" class=\"search\">
+      <input name=\"tag\" placeholder=\"Search #tag\" value=\"{{ request.args.get('tag','') }}\">
+      <button type=\"submit\">Search</button>
+    </form>
+    <div class=\"spacer\"></div>
+    {% if current_user.is_authenticated %}
+      <a href=\"{{ url_for('new_post') }}\" class=\"btn\">New Post</a>
+      <a href=\"{{ url_for('explore') }}\">Explore</a>
+      <a href=\"{{ url_for('notifications') }}\">Notifications</a>
+      <a href=\"{{ url_for('profile', username=current_user.username) }}\">@{{ current_user.username }}</a>
+      <a href=\"{{ url_for('settings') }}\">Settings</a>
+      <a href=\"{{ url_for('logout') }}\">Logout</a>
+    {% else %}
+      <a href=\"{{ url_for('login') }}\">Login</a>
+      <a href=\"{{ url_for('register') }}\" class=\"btn\">Sign Up</a>
+    {% endif %}
+  </nav>
+
+  {% with messages = get_flashed_messages(with_categories=True) %}
+  {% if messages %}
+    <div class=\"flash\">
+      {% for cat,msg in messages %}
+        <div class=\"flash-item {{ cat }}\">{{ msg }}</div>
+      {% endfor %}
+    </div>
+  {% endif %}
+  {% endwith %}
+
+  <main class=\"container\">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>
+"""
+
+# index.html
+index_html = """{% extends 'layout.html' %}
+{% block content %}
+<h2>Home Feed{% if tag %} — #{{ tag }}{% endif %}</h2>
+{% for p in posts %}
+  {% include 'partials/post_card.html' %}
+{% else %}
+  <p>No posts yet.</p>
+{% endfor %}
+{% endblock %}
+"""
+
+# profile.html
+profile_html = """{% extends 'layout.html' %}
+{% block content %}
+<div class=\"profile\">
+  <img class=\"avatar\" src=\"{{ url_for('uploaded_file', filename=user.avatar) if user.avatar else url_for('static', filename='default-avatar.png') }}\" alt=\"avatar\">
+  <div>
+    <h2>@{{ user.username }}</h2>
+    <p>{{ user.bio }}</p>
+    <div class=\"meta\">
+      <span>{{ followers_count }} followers</span>
+      <span>{{ following_count }} following</span>
+      <span>joined {{ user.created_at|timesince }} ago</span>
+    </div>
+    {% if current_user.is_authenticated and current_user.id != user.id %}
+    <form action=\"{{ url_for('follow', username=user.username) }}\" method=\"post\">
+      <button class=\"btn\" type=\"submit\">{{ 'Unfollow' if is_following else 'Follow' }}</button>
+    </form>
+    {% endif %}
+  </div>
+</div>
+<hr>
+<h3>Posts</h3>
+{% for p in posts %}
+  {% include 'partials/post_card.html' %}
+{% else %}
+  <p>No posts yet.</p>
+{% endfor %}
+{% endblock %}
+"""
+
+# new_post.html
+new_post_html = """{% extends 'layout.html' %}
+{% block content %}
+<h2>New Post</h2>
+<form method=\"post\" enctype=\"multipart/form-data\" class=\"card\">
+  <textarea name=\"content\" placeholder=\"What's happening?\" rows=\"4\"></textarea>
+  <input type=\"text\" name=\"tags\" placeholder=\"tags (comma-separated, e.g. tech, life)\">
+  <input type=\"file\" name=\"media\" accept=\"image/*,video/*\">
+  <button class=\"btn\" type=\"submit\">Post</button>
+</form>
+{% endblock %}
+"""
+
+# post_detail.html
+post_detail_html = """{% extends 'layout.html' %}
+{% block content %}
+{% include 'partials/post_card.html' with context %}
+
+<section class=\"card\">
+  <h3>Comments</h3>
+  {% for c in p.comments|sort(attribute='created_at') %}
+    <div class=\"comment\">
+      <a href=\"{{ url_for('profile', username=c.author.username) }}\">@{{ c.author.username }}</a>
+      <span class=\"dim\">· {{ c.created_at|timesince }}</span>
+      <div>{{ c.text }}</div>
+    </div>
+  {% else %}
+    <p class=\"dim\">No comments yet.</p>
+  {% endfor %}
+
+  {% if current_user.is_authenticated %}
+  <form action=\"{{ url_for('comment', post_id=p.id) }}\" method=\"post\" class=\"comment-form\">
+    <input name=\"text\" placeholder=\"Write a comment...\">
+    <button class=\"btn\">Send</button>
+  </form>
+  {% else %}
+    <p><a href=\"{{ url_for('login') }}\">Log in</a> to comment.</p>
+  {% endif %}
+</section>
+{% endblock %}
+"""
+
+# register.html
+register_html = """{% extends 'layout.html' %}
+{% block content %}
+<h2>Create account</h2>
+<form method=\"post\" class=\"card\">
+  <input name=\"username\" placeholder=\"Username\" required>
+  <input name=\"email\" placeholder=\"Email\" type=\"email\" required>
+  <input name=\"password\" placeholder=\"Password\" type=\"password\" required>
+  <button class=\"btn\">Sign Up</button>
+</form>
+<p class=\"dim\">Have an account? <a href=\"{{ url_for('login') }}\">Log in</a>.</p>
+{% endblock %}
+"""
+
+# login.html
+login_html = """{% extends 'layout.html' %}
+{% block content %}
+<h2>Welcome back</h2>
+<form method=\"post\" class=\"card\">
+  <input name=\"username\" placeholder=\"Username\" required>
+  <input name=\"password\" placeholder=\"Password\" type=\"password\" required>
+  <button class=\"btn\">Log in</button>
+</form>
+<p class=\"dim\">New here? <a href=\"{{ url_for('register') }}\">Create an account</a>.</p>
+{% endblock %}
+"""
+
+# settings.html
+settings_html = """{% extends 'layout.html' %}
+{% block content %}
+<h2>Settings</h2>
+<form method=\"post\" enctype=\"multipart/form-data\" class=\"card\">
+  <textarea name=\"bio\" rows=\"3\" placeholder=\"Your bio (max 280 chars)\">{{ current_user.bio }}</textarea>
+  <label>Avatar (image): <input type=\"file\" name=\"avatar\" accept=\"image/*\"></label>
+  <button class=\"btn\">Save</button>
+</form>
+{% endblock %}
+"""
+
+# notifications.html
+notifications_html = """{% extends 'layout.html' %}
+{% block content %}
+<h2>Notifications</h2>
+<form method=\"post\" action=\"{{ url_for('mark_notifications_read') }}\">
+  <button class=\"btn\">Mark all as read</button>
+</form>
+<div class=\"list\">
+  {% for n in notifs %}
+    <div class=\"card notif {{ 'read' if n.read else 'unread' }}\">
+      {% if n.kind == 'follow' %}
+        <a href=\"{{ url_for('profile', username=n.actor_id|int|attr('username') if false else '' ) }}\"></a>
+      {% endif %}
+      <div>
+        <span>
+          <a href=\"{{ url_for('profile', username=(User.query.get(n.actor_id)).username) }}\">@{{ (User.query.get(n.actor_id)).username }}</a>
+          {% if n.kind == 'like' %} liked your <a href=\"{{ url_for('post_detail', post_id=n.post_id) }}\">post</a>.
+          {% elif n.kind == 'comment' %} commented on your <a href=\"{{ url_for('post_detail', post_id=n.post_id) }}\">post</a>.
+          {% elif n.kind == 'follow' %} started following you.
+          {% endif %}
+        </span>
+        <span class=\"dim\">{{ n.created_at|timesince }} ago</span>
+      </div>
+    </div>
+  {% else %}
+    <p class=\"dim\">You're all caught up.</p>
+  {% endfor %}
+</div>
+{% endblock %}
+"""
+
+# explore.html
+explore_html = """{% extends 'layout.html' %}
+{% block content %}
+<h2>Trending</h2>
+{% for p in posts %}
+  {% include 'partials/post_card.html' %}
+{% else %}
+  <p>No posts.</p>
+{% endfor %}
+{% endblock %}
+"""
+
+# 404.html
+not_found_html = """{% extends 'layout.html' %}
+{% block content %}
+<h2>Not found</h2>
+<p>The page you requested doesn't exist.</p>
+{% endblock %}
+"""
+
+# Partial: post card
+post_card_html = """<article class=\"card post\">
+  <header class=\"post-head\">
+    <img class=\"avatar sm\" src=\"{{ url_for('uploaded_file', filename=p.author.avatar) if p.author.avatar else url_for('static', filename='default-avatar.png') }}\" alt=\"avatar\">
+    <div>
+      <a href=\"{{ url_for('profile', username=p.author.username) }}\">@{{ p.author.username }}</a>
+      <span class=\"dim\">· {{ p.created_at|timesince }}</span>
+    </div>
+  </header>
+  <div class=\"post-content\">{{ p.content }}</div>
+  {% if p.media %}
+    {% if p.media_type == 'image' %}
+      <img class=\"media\" src=\"{{ url_for('uploaded_file', filename=p.media) }}\" alt=\"image\">
+    {% elif p.media_type == 'video' %}
+      <video class=\"media\" controls src=\"{{ url_for('uploaded_file', filename=p.media) }}\"></video>
+    {% endif %}
+  {% endif %}
+  <div class=\"tags\">
+    {% for t in p.tags %}
+      <a class=\"tag\" href=\"{{ url_for('home') }}?tag={{ t.name }}\">#{{ t.name }}</a>
+    {% endfor %}
+  </div>
+  <footer class=\"post-actions\">
+    <form method=\"post\" action=\"{{ url_for('like', post_id=p.id) }}\"> 
+      <button class=\"btn subtle\" type=\"submit\">❤ {{ p.likes|length }}</button>
+    </form>
+    <a class=\"btn subtle\" href=\"{{ url_for('post_detail', post_id=p.id) }}\">💬 {{ p.comments|length }}</a>
+  </footer>
+</article>"""
+
+# -------------------- Static Files --------------------
+# static/styles.css (very minimal, responsive)
+styles_css = """:root{--bg:#0b0c10;--card:#111217;--muted:#9aa0a6;--text:#e8eaed;--acc:#7c5cff;}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,Segoe UI,Roboto,Arial}
+.nav{display:flex;gap:.75rem;align-items:center;padding:10px 16px;background:#0f1115;border-bottom:1px solid #1c1e26;position:sticky;top:0}
+.brand{font-weight:700;text-decoration:none;color:var(--text)}.spacer{flex:1}
+.nav a{color:var(--text);text-decoration:none;opacity:.9}.nav .btn{background:var(--acc);padding:.4rem .75rem;border-radius:999px;color:white}
+.search{display:flex;gap:.5rem;margin-left:1rem}.search input{padding:.4rem .6rem;border-radius:8px;border:1px solid #2a2d36;background:#0c0e14;color:var(--text)}
+.container{max-width:760px;margin:24px auto;padding:0 16px}
+.card{background:var(--card);border:1px solid #1c1e26;border-radius:16px;padding:12px;margin:12px 0}
+.flash{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:1000}
+.flash-item{padding:10px 12px;border-radius:10px;background:#1f222b;border:1px solid #2b2f3a}
+.flash-item.success{border-color:#2ecc71}.flash-item.error{border-color:#e74c3c}
+.post .media{width:100%;border-radius:12px;margin-top:8px}
+.avatar{width:72px;height:72px;border-radius:50%;background:#222;object-fit:cover}.avatar.sm{width:36px;height:36px}
+.profile{display:flex;gap:16px;align-items:center}
+.post-head{display:flex;gap:10px;align-items:center}
+.post-actions{display:flex;gap:10px;margin-top:8px}
+.btn{border:none;cursor:pointer}.btn.subtle{background:#1a1d24;color:#cfd3dc;border-radius:999px;padding:.35rem .7rem}
+.dim{color:var(--muted)}
+textarea,input{width:100%;padding:.6rem .7rem;border-radius:10px;border:1px solid #2a2d36;background:#0c0e14;color:var(--text)}
+textarea{resize:vertical}
+.comment{padding:8px;border-bottom:1px solid #1c1e26}
+.tag{display:inline-block;padding:.2rem .5rem;background:#1a1d24;border-radius:999px;margin-right:6px;text-decoration:none;color:#cfd3dc}
+.list .notif{display:flex;gap:12px;align-items:center}
+.unread{border-color:#7c5cff66}
+"""
+
+# static/default-avatar.png — use any 128x128 placeholder (not included here)
+
+# -------------------- Helper: write files (optional) --------------------
+# Run this function once in a Python REPL to materialize templates/static quickly.
+if __name__ == "__main__" and os.environ.get("WRITE_FILES") == "1":
+    files = {
+        os.path.join(TEMPLATES_DIR, 'layout.html'): layout_html,
+        os.path.join(TEMPLATES_DIR, 'index.html'): index_html,
+        os.path.join(TEMPLATES_DIR, 'profile.html'): profile_html,
+        os.path.join(TEMPLATES_DIR, 'new_post.html'): new_post_html,
+        os.path.join(TEMPLATES_DIR, 'post_detail.html'): post_detail_html,
+        os.path.join(TEMPLATES_DIR, 'register.html'): register_html,
+        os.path.join(TEMPLATES_DIR, 'login.html'): login_html,
+        os.path.join(TEMPLATES_DIR, 'settings.html'): settings_html,
+        os.path.join(TEMPLATES_DIR, 'notifications.html'): notifications_html,
+        os.path.join(TEMPLATES_DIR, 'explore.html'): explore_html,
+        os.path.join(TEMPLATES_DIR, '404.html'): not_found_html,
+        os.path.join(TEMPLATES_DIR, 'partials'): None,
+    }
+    partials_dir = os.path.join(TEMPLATES_DIR, 'partials')
+    os.makedirs(partials_dir, exist_ok=True)
+    with open(os.path.join(partials_dir, 'post_card.html'), 'w', encoding='utf-8') as f:
+        f.write(post_card_html)
+    for path, content in files.items():
+        if content is None:
+            continue
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(content)
+    with open(os.path.join(STATIC_DIR, 'styles.css'), 'w', encoding='utf-8') as f:
+        f.write(styles_css)
+    print("Templates and styles written. Run `flask run`.\nNote: Place an image at static/default-avatar.png for a nicer default avatar.")
+
+# -------------------- Run --------------------
+if __name__ == "__main__":
+    app.run(debug=True)
